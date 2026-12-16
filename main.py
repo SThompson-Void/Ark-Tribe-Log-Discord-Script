@@ -1,4 +1,4 @@
-"""ARK Tribe Logger V2.8 - direct monitor capture."""
+"""ARK Tribe Logger V2.10 - direct monitor capture."""
 import asyncio
 import hashlib
 import logging
@@ -43,6 +43,23 @@ REGION_FAILURE_LIMIT = 3
 # Conservative initial policy: only explicitly hostile destruction/kill alerts.
 ALERT_COOLDOWN = 60
 HISTORY_LIMIT = 2000
+# Optional fixed cutoff, e.g. 185 or 185,10:15:31.
+MIN_LOG_TIME = os.getenv("MIN_LOG_TIME", "").strip()
+
+def configured_floor():
+    if not MIN_LOG_TIME:
+        return None
+    day, sep, stamp = MIN_LOG_TIME.partition(",")
+    stamp = stamp.strip() if sep else "00:00:00"
+    if not day.strip().isdigit() or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d", stamp):
+        raise ValueError("MIN_LOG_TIME must be a day or day,HH:MM:SS")
+    return int(day), stamp
+
+def event_key(event):
+    return event.day, event.stamp
+
+def before_floor(event, floor):
+    return floor is not None and event_key(event) < floor
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('ark')
 # Recognize damaged headers as boundaries even if their time is invalid.
@@ -74,8 +91,43 @@ def similarity(a, b):
     return SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
+# Only repair known species aliases in species-shaped contexts.
+SPECIES_ALIASES = {
+    "giaganotosaurus": "Giganotosaurus", "giaanotosaurus": "Giganotosaurus",
+    "glaanotosaurush": "Giganotosaurus", "giqanotosaurus": "Giganotosaurus",
+    "polson wyvern": "Poison Wyvern", "polson wvvern": "Poison Wyvern",
+    "poison wvvern": "Poison Wyvern", "tek strvder": "Tek Stryder",
+}
+
+
+def structured_cleanup(body):
+    # Repair level markers only after the conventional name/level separator.
+    body = re.sub(r"(\s-\s*)Lv[lIi!1]\s*[\W_]*([0-9]+)",
+                  lambda m: m[1] + "Lvl " + m[2], body, flags=re.I)
+    # Remove OCR debris immediately before a recognizable destruction action.
+    body = re.sub(r"(?<=\d)\s+[\W_]*(?:destroved|destrovad|destroyed)\s+(?:vour|your)\b",
+                  " destroyed your", body, flags=re.I)
+    # Known parenthesized species: do not fuzzy-match arbitrary names.
+    species = ("Giganotosaurus", "Desmodus", "Poison Wyvern", "Tek Stryder",
+               "Stegosaurus", "Dilophosaur", "Wyvern")
+    aliases = {**{v.casefold(): v for v in species}, **SPECIES_ALIASES}
+    names = "|".join(re.escape(v) for v in sorted(aliases, key=len, reverse=True))
+    body = re.sub(r"[({\[]\s*(" + names + r")\s*[)}\]:]",
+                  lambda m: "(" + aliases[m[1].casefold()] + ")", body, flags=re.I)
+    # Tribe suffix: preserve the name exactly, repair only delimiters.
+    if re.match(r"Your Tribe killed\b", body, re.I):
+        body = re.sub(r"\s+[|_\\]+\s*(?=[({\[]Tribe of )", " ", body, flags=re.I)
+        body = re.sub(r"[({\[]\s*(Tribe of [^(){}\[\]\n]+?)[)}\]](?:[!lI])?(?:\s+[^\w\s]+)*\s*$",
+                      lambda m: "(" + m[1].strip() + ")!", body, flags=re.I)
+    # Freeze events end at a recognized species; remove only trailing debris.
+    if re.search(r"\bfroze\b", body, re.I):
+        body = re.sub(r"(\((?:" + "|".join(map(re.escape, species)) + r")\))[\W_]*$", r"\1", body, flags=re.I)
+    return body
+
+
 def correct_content(body):
     body = body.translate(str.maketrans({"‘":"'", "’":"'", "“":'"', "”":'"'}))
+    body = structured_cleanup(body)
     # Remove standalone punctuation noise, not punctuation inside names.
     body = re.sub(r"(?<!\S)[~=_+&™»<>.]+(?!\S)", "", body)
     body = re.sub(r"^\b(?:yaur|your)\b(?=\s+Tribe)", "Your", body, flags=re.I)
@@ -102,7 +154,7 @@ def correct_content(body):
     body = re.sub(r"(?<!\S)[;:*\\~=_+&™»<>]+(?!\S)", "", body)
     body = re.sub(r"\s+[^\w\s]+(?=\s+destroyed your\b)", "", body, flags=re.I)
     body = re.sub(r"(?<=!)\s+[^\w\s]+$", "", body)
-    return ' '.join(body.split())
+    return ' '.join(structured_cleanup(body).split())
 
 
 def comparable(body):
@@ -350,6 +402,9 @@ class Logger(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default(), allowed_mentions=discord.AllowedMentions.none())
         self.seen = set()
+        self.floor = configured_floor()
+        self.history_min = None
+        self.high_water = None
         self.event_index = defaultdict(set)
         self.previous_events = []
         self.previous = Counter()
@@ -385,6 +440,9 @@ class Logger(discord.Client):
             if digest:
                 self.seen.add(digest)
             for event in parse_events(description, history=True):
+                key = event_key(event)
+                self.history_min = key if self.history_min is None else min(self.history_min, key)
+                self.high_water = key if self.high_water is None else max(self.high_water, key)
                 self.seen.add(event.digest)
                 self.event_index[(event.day, event.stamp)].add(comparable(event.content))
             if message.mention_everyone:
@@ -411,19 +469,21 @@ class Logger(discord.Client):
         return any(similarity(body, old) >= DUPLICATE_SIMILARITY
                    for old in self.event_index.get((event.day, event.stamp), ()))
 
-    async def deliver(self, event):
+    async def deliver(self, event, *, historical=False):
         async with self.send_lock:
             digest = event.digest
-            if self.is_duplicate(event):
+            if before_floor(event, self.floor) or self.is_duplicate(event):
                 return
             await asyncio.sleep(random.uniform(0.5, 3))
             if not self.is_ready() or not self.synced:
                 return
             await self.sync(100)
-            if self.is_duplicate(event):
+            if before_floor(event, self.floor) or self.is_duplicate(event):
                 return
             label, color, alert = severity(event)
-            ping = alert and time.time()-self.last_alert >= ALERT_COOLDOWN
+            ping = (alert and not historical
+                    and (self.high_water is None or event_key(event) >= self.high_water)
+                    and time.time()-self.last_alert >= ALERT_COOLDOWN)
             content = ansi_message(event, ping)
             if len(content.encode('utf-16-le')) // 2 > 2000:
                 log.warning('Skipping oversized ANSI event: %s', digest)
@@ -470,9 +530,21 @@ class Logger(discord.Client):
             self.previous_events = [(event, current[d]) for d, event in events.items()]
             self.previous = current
             log.info("OCR: %d chars, %d parsed events, %d confirmed, %d already sent", len(text), len(events), sum(v >= OCR_CONFIRMATIONS for v in current.values()), sum(self.is_duplicate(e) for e in events.values()))
-            for event in sorted(events.values(), key=lambda e:(e.day,e.stamp)):
-                if current[event.digest] >= OCR_CONFIRMATIONS:
-                    await self.deliver(event)
+            confirmed = [e for e in events.values() if current[e.digest] >= OCR_CONFIRMATIONS]
+            if not confirmed:
+                return
+            # Freeze the floor once; scrolling must never lower it.
+            if self.floor is None:
+                self.floor = min(map(event_key, confirmed))
+                log.info('Initial log cutoff: Day %d, %s', *self.floor)
+            historical = self.high_water is None
+            batch_water = self.high_water
+            skipped = sum(before_floor(e, self.floor) for e in confirmed)
+            if skipped:
+                log.info('Skipped %d events older than cutoff Day %d, %s', skipped, *self.floor)
+            for event in sorted(confirmed, key=event_key):
+                if not before_floor(event, self.floor):
+                    await self.deliver(event, historical=historical or (batch_water is not None and event_key(event) < batch_water))
             return
     async def monitor(self):
         await self.wait_until_ready()
@@ -482,6 +554,10 @@ class Logger(discord.Client):
                 if not self.synced:
                     self.channel = await self.fetch_channel(CHANNEL_ID)
                     await self.sync(HISTORY_LIMIT)
+                    if self.floor is None and self.history_min is not None:
+                        self.floor = self.history_min
+                    if self.floor is not None:
+                        log.info('Log cutoff: Day %d, %s', *self.floor)
                     self.synced = True
                     log.info('Loaded %d event hashes', len(self.seen))
                 await self.step()
@@ -505,7 +581,7 @@ def main():
     except Exception:
         pass
     if AUTO_RECONNECT:
-        log.warning('Auto-reconnect disabled in V2.8: no verified game window for input')
+        log.warning('Auto-reconnect disabled in V2.10: no verified game window for input')
     Logger().run(TOKEN)
 
 
