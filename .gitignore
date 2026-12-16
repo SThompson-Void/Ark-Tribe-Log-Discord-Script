@@ -1,2 +1,10 @@
-.env
 tempCodeRunnerFile.py
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.log
+debug/
+capture_test/
+test.py

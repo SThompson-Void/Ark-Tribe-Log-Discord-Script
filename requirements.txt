@@ -1,0 +1,8 @@
+discord.py
+python-dotenv
+opencv-python
+numpy
+mss
+pytesseract
+pywin32
+pydirectinput
