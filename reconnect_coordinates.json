@@ -1,0 +1,30 @@
+{
+  "monitor": 1,
+  "resolution": [
+    2560,
+    1440
+  ],
+  "session_filter": "player dedicated arks",
+  "points": {
+    "accept": [
+      1161,
+      762
+    ],
+    "join_ark": [
+      446,
+      699
+    ],
+    "session_filter": [
+      659,
+      1262
+    ],
+    "filter_option": [
+      609,
+      1315
+    ],
+    "join_last_session": [
+      992,
+      1250
+    ]
+  }
+}

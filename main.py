@@ -1,4 +1,8 @@
-"""ARK Tribe Logger V2.10 - direct monitor capture."""
+"""ARK Tribe Logger V2.12.5 - Microsoft Store ARK, calibrated guarded reconnect."""
+import argparse
+import json
+import ctypes
+import csv
 import asyncio
 import hashlib
 import logging
@@ -19,7 +23,9 @@ import mss
 import numpy as np
 import pydirectinput as keys
 import pytesseract
+import win32api
 import win32gui
+import win32process
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
@@ -29,7 +35,7 @@ CHANNEL_ID = int(os.getenv('CHANNEL_ID', '0'))
 PROCESS_NAME = os.getenv('ARK_PROCESS_NAME', 'ShooterGame.exe')
 CAPTURE_MONITOR = os.getenv('CAPTURE_MONITOR', 'auto').strip().lower()
 WINDOW_TITLE = os.getenv('ARK_WINDOW_TITLE', 'ARK: Survival Evolved')
-AUTO_RECONNECT = os.getenv('AUTO_RECONNECT', 'true').lower() == 'true'
+AUTO_RECONNECT = os.getenv('AUTO_RECONNECT', 'false').lower() == 'true'
 OPEN_TRIBE_LOG_KEY = os.getenv('OPEN_TRIBE_LOG_KEY', 'l')
 SCAN_INTERVAL = float(os.getenv('SCAN_INTERVAL', '3'))
 RECONNECT_INTERVAL = float(os.getenv('RECONNECT_INTERVAL', '30'))
@@ -45,6 +51,16 @@ ALERT_COOLDOWN = 60
 HISTORY_LIMIT = 2000
 # Optional fixed cutoff, e.g. 185 or 185,10:15:31.
 MIN_LOG_TIME = os.getenv("MIN_LOG_TIME", "").strip()
+
+# Reconnect is opt-in. Dry run logs proposed actions without sending input.
+RECONNECT_DRY_RUN = os.getenv('RECONNECT_DRY_RUN', 'true').lower() == 'true'
+RECONNECT_STATUS = os.getenv('RECONNECT_STATUS_NOTIFICATIONS', 'true').lower() == 'true'
+SESSION_FILTER = os.getenv('ARK_SESSION_FILTER', 'Player Dedicated Arks').strip().lower()
+HUD_MARKERS = tuple(x.strip().lower() for x in os.getenv('ARK_HUD_MARKERS', 'Server Players,Player FPS').split(',') if x.strip())
+SERVER_SEARCH_WAIT = max(0, float(os.getenv('SERVER_SEARCH_WAIT', '15')))
+RECONNECT_SCAN_INTERVAL = max(.05, float(os.getenv('RECONNECT_SCAN_INTERVAL', '.25')))
+RECONNECT_ACTION_DELAY = max(.1, float(os.getenv('RECONNECT_ACTION_DELAY', '.5')))
+RECONNECT_VERIFY_RETRIES = 2
 
 def configured_floor():
     if not MIN_LOG_TIME:
@@ -65,7 +81,7 @@ log = logging.getLogger('ark')
 # Recognize damaged headers as boundaries even if their time is invalid.
 NUM = r"[0-9OoIl|]"
 PATTERN = re.compile(r"\b(?:Day|Dav|D ay)\s+([0-9OoIl|]+)\s*[,.:;]?\s*(" + NUM + r"{1,2})\s*[:.;]\s*(" + NUM + r"{2})\s*[:.;]\s*(" + NUM + r"{2})\s*[:;,-]?", re.I)
-BOUNDARY = re.compile(r"\b(?:Day|Dav|D ay)\s+[0-9OoIl|]+(?=\s*[,.:;]|\s+[0-9OoIl|])", re.I)
+BOUNDARY = re.compile(r"\b(?:Day|Dav|D ay)\s*[=:(]?\s*[0-9OoIl|]+(?=\s*[,.:;%]|\s+[0-9OoIl|])", re.I)
 
 def number(value):
     return int(value.translate(str.maketrans("OoIilL|", "0011111")))
@@ -229,7 +245,7 @@ def ansi_message(event, ping=False):
             + '\n```')
 
 
-def capture(preferred=None):
+def capture(preferred=None, reconnect=False):
     # Process presence is diagnostic; a visible tribe log is the capture gate.
     result = subprocess.run(['tasklist', '/FI', f'IMAGENAME eq {PROCESS_NAME}', '/FO', 'CSV', '/NH'], capture_output=True, text=True, timeout=10, creationflags=0x08000000)
     if result.returncode != 0:
@@ -247,6 +263,7 @@ def capture(preferred=None):
                 indices.insert(0, preferred)
         else:
             indices = [int(CAPTURE_MONITOR)]
+        visual = None
         for index in indices:
             if not 1 <= index < len(monitors):
                 raise ValueError(f'Invalid CAPTURE_MONITOR: {index}')
@@ -266,7 +283,9 @@ def capture(preferred=None):
                 (ROOT/'debug'/f'anchors_{index}.txt').write_text(repr(anchors), encoding='utf-8')
             if region is not None:
                 return index, img, region, anchors
-    return None
+            if reconnect and coordinates and index == coordinates['monitor']:
+                visual = (index, img, None, anchors)
+    return visual if reconnect else None
 
 
 def ocr_ui(img):
@@ -380,14 +399,39 @@ def read_logs(img, region):
 
 
 def click(frame, rect):
-    hwnd,x,y,_ = frame
-    if win32gui.GetForegroundWindow() != hwnd:
-        return False
+    hwnd,x,y,img = frame
     l,t,r,b = rect
     px, py = x+(l+r)//2, y+(t+b)//2
-    if win32gui.GetAncestor(win32gui.WindowFromPoint((px, py)), 2) != hwnd:
+    if not (x <= px < x+img.shape[1] and y <= py < y+img.shape[0]):
+        log.warning('Input guard: target outside calibrated monitor')
         return False
-    keys.click(px, py)
+    def target_ok():
+        if win32gui.GetForegroundWindow() != hwnd:
+            return False
+        left,top,right,bottom = win32gui.GetWindowRect(hwnd)
+        if not (left <= px < right and top <= py < bottom):
+            return False
+        hit = win32gui.WindowFromPoint((px, py))
+        return bool(hit and (hit == hwnd or win32gui.GetAncestor(hit, 2) == hwnd))
+    if not target_ok():
+        log.warning('Input guard: target (%s,%s) not in foreground ARK window', px, py)
+        return False
+    # Win32 cursor positioning uses desktop coordinates, including secondary monitors.
+    try:
+        win32api.SetCursorPos((px, py))
+    except Exception as exc:
+        log.warning("Reconnect cursor positioning failed at (%s,%s): %s", px, py, exc)
+        return False
+    time.sleep(.15)
+    if win32gui.GetCursorPos() != (px, py) or not target_ok():
+        log.warning('Input guard: cursor moved or foreground changed before click')
+        return False
+    log.info('Reconnect input: sending mouse click at (%s,%s)', px, py)
+    keys.mouseDown()
+    try:
+        time.sleep(.10)
+    finally:
+        keys.mouseUp()
     return True
 
 
@@ -396,6 +440,319 @@ def button_enabled(img, rect):
     l,t,r,b = rect
     gray = cv2.cvtColor(img[t:b,l:r], cv2.COLOR_BGR2GRAY)
     return gray.size > 0 and float(np.percentile(gray, 90)) >= 175
+
+
+def foreground_game_frame(preferred=None):
+    # Input ownership is independent of visual recognition.
+    hwnd = win32gui.GetForegroundWindow()
+    if not hwnd:
+        log.info('Input guard: no foreground HWND')
+        return None
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    title = win32gui.GetWindowText(hwnd)
+    if title.strip().casefold() != WINDOW_TITLE.strip().casefold():
+        log.info('Input guard: foreground title mismatch: PID=%s title=%r expected=%r', pid, title, WINDOW_TITLE)
+        return None
+    def task_rows(filter_value):
+        result = subprocess.run(['tasklist', '/FI', filter_value, '/FO', 'CSV', '/NH'],
+            capture_output=True, text=True, timeout=10, creationflags=0x08000000)
+        if result.returncode != 0:
+            log.warning('Input guard: tasklist failed for %s', filter_value)
+            return []
+        return [(row[0].casefold(), int(row[1])) for row in csv.reader(result.stdout.splitlines())
+                if len(row) >= 2 and row[1].isdigit()]
+    owners = task_rows(f'PID eq {pid}')
+    if not any(p == pid and name in ('applicationframehost.exe', PROCESS_NAME.casefold()) for name,p in owners):
+        log.info('Input guard: unsupported foreground owner: PID=%s processes=%s', pid, owners)
+        return None
+    games = task_rows(f'IMAGENAME eq {PROCESS_NAME}')
+    if not any(name == PROCESS_NAME.casefold() for name,p in games):
+        log.info('Input guard: required game process %s not found', PROCESS_NAME)
+        return None
+    log.info('Input guard: ARK title and process verified; foreground PID=%s owner=%s', pid, owners)
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    factory = getattr(mss, 'MSS', None) or mss.mss
+    with factory() as sct:
+        for index, mon in enumerate(sct.monitors[1:], 1):
+            if preferred is not None and index != preferred:
+                continue
+            if CAPTURE_MONITOR != 'auto' and index != int(CAPTURE_MONITOR):
+                continue
+            x,y,w,h = (mon[k] for k in ('left','top','width','height'))
+            if max(abs(left-x), abs(top-y), abs(right-x-w), abs(bottom-y-h)) > 16:
+                log.info('Input guard: ARK rect=%s monitor=%s', (left,top,right,bottom), (x,y,x+w,y+h))
+                continue
+            img = cv2.cvtColor(np.asarray(sct.grab(mon)), cv2.COLOR_BGRA2BGR)
+            if win32gui.GetForegroundWindow() == hwnd:
+                return hwnd,x,y,img
+    return None
+
+
+def reconnect_visual_frame(preferred=None):
+    factory = getattr(mss, 'MSS', None) or mss.mss
+    with factory() as sct:
+        indices = [coordinates['monitor']] if coordinates else (list(range(1, len(sct.monitors))) if CAPTURE_MONITOR == 'auto' else [int(CAPTURE_MONITOR)])
+        if any(i >= len(sct.monitors) for i in indices):
+            log.warning('Calibrated monitor unavailable')
+            return None
+        if preferred in indices:
+            indices.remove(preferred)
+            indices.insert(0, preferred)
+        for index in indices:
+            img = cv2.cvtColor(np.asarray(sct.grab(sct.monitors[index])), cv2.COLOR_BGRA2BGR)
+            lines = anchor_pass(img) + ocr_ui(img)
+            state = reconnect_state(lines)
+            if state != 'unknown':
+                return index, img, lines, state
+    return None
+
+
+def reconnect_state(lines):
+    has = lambda phrase: locate(lines, phrase) is not None
+    if has('network failure message'):
+        return 'failure'
+    if has('session list') and has('session filter'):
+        return 'browser'
+    if has('join ark') and has('options'):
+        return 'menu'
+    if has('tribe log') and has('reverse log order'):
+        return 'logs'
+    if len(HUD_MARKERS) >= 2 and all(has(x) for x in HUD_MARKERS):
+        return 'game'
+    return 'unknown'
+
+
+def browser_label(img, bounds, phrase):
+    # Targeted OCR of the small footer controls, using proportional regions.
+    h,w = img.shape[:2]
+    l,t,r,b = (round(v*d) for v,d in zip(bounds,(w,h,w,h)))
+    crop = img[t:b,l:r]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv,(78,35,75),(110,255,255))
+    for view in (gray,255-mask):
+        view = cv2.resize(view,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+        text = pytesseract.image_to_string(view,config='--psm 7',timeout=10)
+        clean = lambda x: re.sub(r'[^a-z0-9]','',x.lower())
+        if clean(phrase) in clean(text):
+            return l,t,r,b
+    return None
+
+
+CALIBRATION = ROOT / 'reconnect_coordinates.json'
+POINT_NAMES = ('accept', 'join_ark', 'session_filter', 'filter_option', 'join_last_session')
+coordinates = None
+
+
+def load_coordinates():
+    data = json.loads(CALIBRATION.read_text(encoding='utf-8'))
+    w, h = data['resolution']
+    if not all(type(v) is int and v > 0 for v in (w,h,data['monitor'])):
+        raise ValueError('Invalid monitor or resolution')
+    if data['session_filter'] != SESSION_FILTER:
+        raise ValueError('Session filter changed; run --setup again')
+    for name in POINT_NAMES:
+        x,y = data['points'][name]
+        if not (type(x) is int and type(y) is int and 0 <= x < w and 0 <= y < h):
+            raise ValueError(f'Invalid point: {name}')
+    return data
+
+
+def setup_coordinates():
+    setup_key = os.getenv('RECONNECT_SETUP_KEY', 'F1').strip().upper()
+    if not re.fullmatch(r'F(?:[1-9]|1[0-9]|2[0-4])', setup_key):
+        raise SystemExit('RECONNECT_SETUP_KEY must be F1 through F24')
+    setup_vk = 0x70 + int(setup_key[1:]) - 1
+    factory = getattr(mss, 'MSS', None) or mss.mss
+    with factory() as sct:
+        for i, mon in enumerate(sct.monitors[1:], 1):
+            print(f"Monitor {i}: {mon}")
+        index = int(input('ARK monitor number: ') if CAPTURE_MONITOR == 'auto' else CAPTURE_MONITOR)
+        if not 1 <= index < len(sct.monitors):
+            raise ValueError('Invalid monitor')
+        mon = sct.monitors[index]
+        points = {}
+        print(f'Setup sends no inputs. Navigate manually. Hover over each target and press {setup_key}; then click manually to advance. Esc cancels.')
+        prompts = ('Accept on network failure', 'Join ARK actual clickable area', 'Session filter dropdown', f'Expanded dropdown option: {SESSION_FILTER}', 'Join Last Played Session')
+        user32 = ctypes.windll.user32
+        for name, prompt in zip(POINT_NAMES, prompts):
+            print(f'Hover over {prompt}, then press {setup_key}.', flush=True)
+            while True:
+                if user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    raise KeyboardInterrupt
+                if not user32.GetAsyncKeyState(setup_vk) & 0x8000:
+                    break
+                time.sleep(.05)
+            while True:
+                if user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    raise KeyboardInterrupt
+                if user32.GetAsyncKeyState(setup_vk) & 0x8000:
+                    x,y = win32gui.GetCursorPos()
+                    x,y = x-mon['left'],y-mon['top']
+                    if 0 <= x < mon['width'] and 0 <= y < mon['height']:
+                        points[name] = [x,y]
+                        print(f'Saved {name}: {x}, {y}', flush=True)
+                        break
+                    print(f'Cursor outside selected monitor; release {setup_key} and retry.', flush=True)
+                    while user32.GetAsyncKeyState(setup_vk) & 0x8000:
+                        time.sleep(.05)
+                time.sleep(.05)
+        data = dict(monitor=index, resolution=[mon['width'],mon['height']], session_filter=SESSION_FILTER, points=points)
+        tmp = CALIBRATION.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data, indent=2), encoding='utf-8')
+        tmp.replace(CALIBRATION)
+        print(f'Calibration saved to {CALIBRATION}')
+
+
+def reconnect_action(state, lines, img, browser_age, index):
+    h,w = img.shape[:2]
+    if not coordinates or coordinates['monitor'] != index or coordinates['resolution'] != [w,h]:
+        log.warning('Reconnect paused: monitor/resolution differs from calibration; run --setup')
+        return None
+    def point(name, kind='click'):
+        x,y = coordinates['points'][name]
+        return kind, (x,y,x,y)
+    if state == 'failure':
+        return point('accept')
+    if state == 'menu':
+        return point('join_ark')
+    if state == 'browser':
+        choices = ('player dedicated arks','unofficial pc sessions','non dedicated arks','favorites')
+        selected = next((p for p in choices if browser_label(img,(.162,.865,.279,.892),p)),None)
+        rows = [(p,locate(lines,p)) for p in choices]
+        expanded = [(p,box) for p,box in rows if box and box[0]<w*.31 and box[1]>h*.892]
+        if expanded:
+            if any(p == SESSION_FILTER for p,box in expanded):
+                return point('filter_option')
+            log.info('Reconnect browser: dropdown detected but target not verified')
+            return None
+        log.info('Reconnect browser: selected=%s target=%s age=%.1fs',selected,SESSION_FILTER,browser_age)
+        if selected is None:
+            return None
+        if selected != SESSION_FILTER:
+            return point('session_filter')
+        if browser_age < SERVER_SEARCH_WAIT:
+            return None
+        # Require the join label to appear; use calibration only for clicking.
+        x,y = coordinates['points']['join_last_session']
+        bounds = (max(0,x/w-.15), max(0,y/h-.035), min(1,x/w+.15), min(1,y/h+.035))
+        if not (locate(lines, 'join last played session') or browser_label(img,bounds,'join last played session')):
+            log.info('Reconnect browser: waiting for Join Last Played Session label')
+            return None
+        return point('join_last_session', 'join')
+    if state == 'game':
+        return 'key', OPEN_TRIBE_LOG_KEY
+    return None
+
+
+class ReconnectController:
+    def __init__(self):
+        self.state = None
+        self.count = 0
+        self.since = time.monotonic()
+        self.next_action = 0
+        self.loading_until = 0
+        self.active = False
+        self.last_plan = None
+        self.confirmed_outage = False
+        self.visual_monitor = None
+
+    def reset(self):
+        self.__init__()
+
+    def tick(self, preferred=None, captured=None):
+        if captured is not None:
+            index,img,_,lines = captured
+            state = reconnect_state(lines)
+            visual = (index,img,lines,state) if state != 'unknown' else None
+        else:
+            visual = reconnect_visual_frame(preferred)
+        if visual is None:
+            self.count = 0
+            # Unknown OCR is not a confirmed screen transition.
+            return
+        index, img, lines, state = visual
+        now = time.monotonic()
+        if state != self.state or index != self.visual_monitor:
+            self.visual_monitor = index
+            self.state, self.count, self.since = state, 1, now
+            self.last_plan = None
+            self.next_action = 0
+            log.info('Reconnect state: %s', state)
+        else:
+            self.count += 1
+        if state == 'logs':
+            self.reset()
+            return
+        if state in ('failure','menu','browser'):
+            self.active = True
+        if self.active and self.count >= 2 and state in ('failure', 'menu', 'browser'):
+            self.confirmed_outage = True
+        if not self.active or self.count < 2 or now < self.next_action:
+            return
+        if self.loading_until and now < self.loading_until and state not in ('failure','game'):
+            return
+        action = reconnect_action(state, lines, img, now-self.since, index)
+        if action is None:
+            return
+        kind, value = action
+        if RECONNECT_DRY_RUN:
+            if action != self.last_plan:
+                log.info('Reconnect DRY RUN: %s %s', kind, value)
+                self.last_plan = action
+            return
+        frame = foreground_game_frame(index)
+        if frame is None:
+            log.info('Reconnect input paused: ARK ownership not verified; detected state=%s', state)
+            return
+        # Recheck the current screen after ownership verification.
+        for attempt in range(RECONNECT_VERIFY_RETRIES + 1):
+            fresh_lines = anchor_pass(frame[3])
+            fresh_state = reconnect_state(fresh_lines)
+            if fresh_state == 'unknown' or state == 'browser':
+                fresh_lines += ocr_ui(frame[3])
+                fresh_state = reconnect_state(fresh_lines)
+            if fresh_state != 'unknown' or attempt == RECONNECT_VERIFY_RETRIES:
+                break
+            log.info('Reconnect verification: OCR unknown; retrying immediately (%d/%d)', attempt+1, RECONNECT_VERIFY_RETRIES)
+            time.sleep(.05)
+            frame = foreground_game_frame(index)
+            if frame is None:
+                return
+        if fresh_state != state:
+            log.info("Reconnect input paused: screen changed during verification (expected=%s, observed=%s)", state, fresh_state)
+            return
+        fresh_action = reconnect_action(state, fresh_lines, frame[3], now-self.since, index)
+        if fresh_action is None or fresh_action != action:
+            log.info("Reconnect input paused: action changed during verification")
+            return
+        kind, value = fresh_action
+        if win32gui.GetForegroundWindow() != frame[0]:
+            log.info('Input guard: foreground changed before input')
+            return
+        if kind == 'key':
+            log.info('Reconnect input: sending key %s', value)
+            keys.keyDown(value)
+            try:
+                time.sleep(.10)
+            finally:
+                keys.keyUp(value)
+            success = True
+        else:
+            success = click(frame, value)
+        if success:
+            log.info('Reconnect action: %s %s', kind, value)
+            self.next_action = time.monotonic() + (RECONNECT_INTERVAL if kind == 'join' else RECONNECT_ACTION_DELAY)
+            if kind == 'join':
+                self.loading_until = now + LOADING_TIMEOUT
+            elif state == 'failure':
+                self.loading_until = 0
+            elif state == 'browser':
+                self.since = now
+            self.count = 0
+        else:
+            log.warning('Reconnect input not sent; retrying after %.2f seconds', RECONNECT_ACTION_DELAY)
+            self.next_action = time.monotonic() + RECONNECT_ACTION_DELAY
 
 
 class Logger(discord.Client):
@@ -420,6 +777,10 @@ class Logger(discord.Client):
         self.region_shape = None
         self.region_checked = 0
         self.region_failures = 0
+        self.reconnect = ReconnectController()
+        self.status_message = None
+        self.status_text = None
+        self.status_update_at = 0
 
     async def setup_hook(self):
         self.worker = asyncio.create_task(self.monitor())
@@ -495,13 +856,58 @@ class Logger(discord.Client):
             self.event_index[(event.day, event.stamp)].add(comparable(event.content))
             log.info('Delivered %s', event.message)
 
+    async def reconnect_status(self, *, recovered=False):
+        # Dry runs must not announce a real outage. One message per local incident.
+        if not RECONNECT_STATUS or RECONNECT_DRY_RUN or not AUTO_RECONNECT:
+            return
+        if recovered:
+            if self.status_message is None:
+                return
+            text = "🟢 Logging resumed: Server reconnected and tribe logs verified."
+        else:
+            if not self.reconnect.confirmed_outage and self.status_message is None:
+                return
+            stages = {
+                'failure': 'Trying to reconnect to server.',
+                'menu': 'Navigating to server browser.',
+                'browser': 'Waiting for server / attempting to rejoin.',
+                'game': 'Reopening tribe logs.',
+                'unknown': 'Waiting for game to load or a recognized screen.',
+            }
+            text = "🟠 Logging interrupted: " + stages.get(self.reconnect.state, stages['unknown'])
+        if text == self.status_text:
+            return
+        now = time.monotonic()
+        if not recovered and now - self.status_update_at < 10:
+            return
+        try:
+            if self.status_message is None:
+                self.status_message = await self.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            else:
+                await self.status_message.edit(content=text, allowed_mentions=discord.AllowedMentions.none())
+            self.status_text = text
+            self.status_update_at = now
+            if recovered:
+                self.status_message = None
+                self.status_text = None
+                self.status_update_at = 0
+        except discord.NotFound:
+            # Deleted status message: allow a replacement on the next outage scan.
+            self.status_message = None
+            self.status_text = None
+        except discord.HTTPException:
+            log.exception('Reconnect status update failed; monitoring continues')
+
     async def step(self):
-        frame = await asyncio.to_thread(capture, getattr(self, 'monitor_index', None))
-        if frame is None:
+        frame = await asyncio.to_thread(capture, getattr(self, 'monitor_index', None), AUTO_RECONNECT)
+        if frame is None or frame[2] is None:
             self.previous.clear()
             self.previous_events = []
             self.region = None
             log.info('Waiting for ARK tribe log on selected monitor(s)')
+            if AUTO_RECONNECT:
+                await asyncio.to_thread(self.reconnect.tick, getattr(self, 'monitor_index', None), frame)
+                await self.reconnect_status()
             return
         index, img, self.region, anchors = frame
         if getattr(self, 'monitor_index', None) != index:
@@ -531,8 +937,16 @@ class Logger(discord.Client):
             self.previous = current
             log.info("OCR: %d chars, %d parsed events, %d confirmed, %d already sent", len(text), len(events), sum(v >= OCR_CONFIRMATIONS for v in current.values()), sum(self.is_duplicate(e) for e in events.values()))
             confirmed = [e for e in events.values() if current[e.digest] >= OCR_CONFIRMATIONS]
+            if self.high_water is not None:
+                max_day = self.high_water[0] + 100
+                suspect = [e for e in confirmed if e.day > max_day]
+                for e in suspect:
+                    log.warning('Quarantined suspicious day jump: %s', e.message)
+                confirmed = [e for e in confirmed if e.day <= max_day]
             if not confirmed:
                 return
+            self.reconnect.reset()
+            await self.reconnect_status(recovered=True)
             # Freeze the floor once; scrolling must never lower it.
             if self.floor is None:
                 self.floor = min(map(event_key, confirmed))
@@ -566,10 +980,29 @@ class Logger(discord.Client):
             except Exception:
                 log.exception('Monitoring error; retrying')
                 await asyncio.sleep(5)
-            await asyncio.sleep(SCAN_INTERVAL)
+            await asyncio.sleep(RECONNECT_SCAN_INTERVAL if AUTO_RECONNECT and self.region is None else SCAN_INTERVAL)
 
 
 def main():
+    global coordinates
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-setup', '--setup', action='store_true', help='Record reconnect click coordinates')
+    args = parser.parse_args()
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+    if args.setup:
+        try:
+            setup_coordinates()
+        except KeyboardInterrupt:
+            print('Setup cancelled; existing calibration unchanged.')
+        return
+    if AUTO_RECONNECT:
+        try:
+            coordinates = load_coordinates()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f'Reconnect calibration unavailable: {exc}. Run --setup first.')
     if not TOKEN or not CHANNEL_ID:
         raise SystemExit('Set DISCORD_TOKEN and CHANNEL_ID in .env')
     if not Path(pytesseract.pytesseract.tesseract_cmd).is_file():
@@ -581,7 +1014,10 @@ def main():
     except Exception:
         pass
     if AUTO_RECONNECT:
-        log.warning('Auto-reconnect disabled in V2.10: no verified game window for input')
+        if SESSION_FILTER not in ('player dedicated arks', 'unofficial pc sessions'):
+            raise SystemExit('Invalid ARK_SESSION_FILTER')
+        log.info('Microsoft Store ARK reconnect; dry run=%s; filter=%s; title=%r', RECONNECT_DRY_RUN, SESSION_FILTER, WINDOW_TITLE)
+        log.info('Calibration loaded: monitor=%s resolution=%s points=%s', coordinates['monitor'], coordinates['resolution'], coordinates['points'])
     Logger().run(TOKEN)
 
 
