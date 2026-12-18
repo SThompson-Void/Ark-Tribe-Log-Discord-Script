@@ -1,4 +1,4 @@
-"""ARK Tribe Logger V2.12.5 - Microsoft Store ARK, calibrated guarded reconnect."""
+"""ARK Tribe Logger V2.12.8 - Microsoft Store ARK, calibrated guarded reconnect."""
 import argparse
 import json
 import ctypes
@@ -61,6 +61,8 @@ SERVER_SEARCH_WAIT = max(0, float(os.getenv('SERVER_SEARCH_WAIT', '15')))
 RECONNECT_SCAN_INTERVAL = max(.05, float(os.getenv('RECONNECT_SCAN_INTERVAL', '.25')))
 RECONNECT_ACTION_DELAY = max(.1, float(os.getenv('RECONNECT_ACTION_DELAY', '.5')))
 RECONNECT_VERIFY_RETRIES = 2
+TRIBE_LOG_KEY_HOLD = max(.1, float(os.getenv('TRIBE_LOG_KEY_HOLD', '.3')))
+TRIBE_LOG_KEY_RETRY = max(2, float(os.getenv('TRIBE_LOG_KEY_RETRY', '5')))
 
 def configured_floor():
     if not MIN_LOG_TIME:
@@ -501,13 +503,13 @@ def reconnect_visual_frame(preferred=None):
         for index in indices:
             img = cv2.cvtColor(np.asarray(sct.grab(sct.monitors[index])), cv2.COLOR_BGRA2BGR)
             lines = anchor_pass(img) + ocr_ui(img)
-            state = reconnect_state(lines)
-            if state != 'unknown':
+            state = reconnect_state(lines, img)
+            if state != 'unknown' or len(indices) == 1:
                 return index, img, lines, state
     return None
 
 
-def reconnect_state(lines):
+def reconnect_state(lines, img=None):
     has = lambda phrase: locate(lines, phrase) is not None
     if has('network failure message'):
         return 'failure'
@@ -519,6 +521,18 @@ def reconnect_state(lines):
         return 'logs'
     if len(HUD_MARKERS) >= 2 and all(has(x) for x in HUD_MARKERS):
         return 'game'
+    if img is not None and len(HUD_MARKERS) >= 2:
+        h,w = img.shape[:2]
+        gray = cv2.cvtColor(img[:max(1,int(h*.12)), :max(1,int(w*.16))], cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+        clean = lambda text: re.sub(r'[^a-z0-9]', '', text.lower())
+        for view in (gray, 255-cv2.threshold(gray,175,255,cv2.THRESH_BINARY)[1]):
+            text = pytesseract.image_to_string(view,config='--psm 6',timeout=5)
+            if DEBUG:
+                folder = ROOT/'debug'; folder.mkdir(exist_ok=True)
+                (folder/'reconnect_hud.txt').write_text(text,encoding='utf-8')
+            if all(clean(marker) in clean(text) for marker in HUD_MARKERS):
+                return 'game'
     return 'unknown'
 
 
@@ -605,6 +619,8 @@ def setup_coordinates():
 
 
 def reconnect_action(state, lines, img, browser_age, index):
+    if state == 'game':
+        return 'key', OPEN_TRIBE_LOG_KEY
     h,w = img.shape[:2]
     if not coordinates or coordinates['monitor'] != index or coordinates['resolution'] != [w,h]:
         log.warning('Reconnect paused: monitor/resolution differs from calibration; run --setup')
@@ -656,6 +672,7 @@ class ReconnectController:
         self.last_plan = None
         self.confirmed_outage = False
         self.visual_monitor = None
+        self.next_key = 0
 
     def reset(self):
         self.__init__()
@@ -663,16 +680,52 @@ class ReconnectController:
     def tick(self, preferred=None, captured=None):
         if captured is not None:
             index,img,_,lines = captured
-            state = reconnect_state(lines)
-            visual = (index,img,lines,state) if state != 'unknown' else None
+            state = reconnect_state(lines, img)
+            visual = (index,img,lines,state)
         else:
             visual = reconnect_visual_frame(preferred)
         if visual is None:
-            self.count = 0
+            if self.state != 'game':
+                self.count = 0
+            else:
+                log.info('Reconnect game: HUD temporarily unreadable; waiting for fresh recognition')
+            if self.active and self.state != 'game':
+                log.info('Reconnect: screen unknown; last recognized=%s; waiting for HUD or menu', self.state)
             # Unknown OCR is not a confirmed screen transition.
             return
         index, img, lines, state = visual
         now = time.monotonic()
+        if state == 'unknown':
+            if self.state in ('failure','menu','browser') and not self.loading_until:
+                log.info('Reconnect: waiting for known menu transition')
+                return
+            if now < self.next_key:
+                return
+            self.next_key = now + TRIBE_LOG_KEY_RETRY
+            log.info('Tribe log missing: attempting guarded key %s without HUD recognition', OPEN_TRIBE_LOG_KEY)
+            if RECONNECT_DRY_RUN:
+                log.info('Reconnect DRY RUN: key %s', OPEN_TRIBE_LOG_KEY)
+                return
+            frame = foreground_game_frame(index)
+            if frame is None:
+                return
+            fresh = anchor_pass(frame[3]) + ocr_ui(frame[3])
+            observed = reconnect_state(fresh)
+            if observed not in ('unknown','game') or detect_region(frame[3], fresh) is not None or locate(fresh, 'tribe log') is not None:
+                log.info('Tribe log key suppressed: fresh screen=%s', observed)
+                return
+            if win32gui.GetForegroundWindow() != frame[0]:
+                return
+            try:
+                keys.keyDown(OPEN_TRIBE_LOG_KEY)
+                try:
+                    time.sleep(TRIBE_LOG_KEY_HOLD)
+                finally:
+                    keys.keyUp(OPEN_TRIBE_LOG_KEY)
+                log.info('Tribe log key sent; checking for logs before retry')
+            except Exception:
+                log.exception('Tribe log fallback key failed')
+            return
         if state != self.state or index != self.visual_monitor:
             self.visual_monitor = index
             self.state, self.count, self.since = state, 1, now
@@ -682,20 +735,29 @@ class ReconnectController:
         else:
             self.count += 1
         if state == 'logs':
-            self.reset()
+            log.info('Reconnect: tribe log visible; suppressing keyboard input')
             return
-        if state in ('failure','menu','browser'):
+        if state in ('failure','menu','browser','game'):
             self.active = True
         if self.active and self.count >= 2 and state in ('failure', 'menu', 'browser'):
             self.confirmed_outage = True
         if not self.active or self.count < 2 or now < self.next_action:
+            if state == 'game':
+                log.info('Reconnect game: active=%s confirmations=%d cooldown=%.1fs', self.active, self.count, max(0, self.next_action-now))
+            return
+        if state == 'game' and now < self.next_key:
+            log.info('Reconnect game: waiting %.1fs before retrying tribe log key', self.next_key-now)
             return
         if self.loading_until and now < self.loading_until and state not in ('failure','game'):
             return
         action = reconnect_action(state, lines, img, now-self.since, index)
         if action is None:
+            if state == 'game':
+                log.warning('Reconnect game: no keyboard action planned')
             return
         kind, value = action
+        if state == 'game':
+            log.info('Reconnect game: tribe log closed; planned key=%s', value)
         if RECONNECT_DRY_RUN:
             if action != self.last_plan:
                 log.info('Reconnect DRY RUN: %s %s', kind, value)
@@ -711,7 +773,7 @@ class ReconnectController:
             fresh_state = reconnect_state(fresh_lines)
             if fresh_state == 'unknown' or state == 'browser':
                 fresh_lines += ocr_ui(frame[3])
-                fresh_state = reconnect_state(fresh_lines)
+                fresh_state = reconnect_state(fresh_lines, frame[3])
             if fresh_state != 'unknown' or attempt == RECONNECT_VERIFY_RETRIES:
                 break
             log.info('Reconnect verification: OCR unknown; retrying immediately (%d/%d)', attempt+1, RECONNECT_VERIFY_RETRIES)
@@ -731,18 +793,25 @@ class ReconnectController:
             log.info('Input guard: foreground changed before input')
             return
         if kind == 'key':
-            log.info('Reconnect input: sending key %s', value)
-            keys.keyDown(value)
+            log.info('Reconnect input: sending key %s (hold %.2fs)', value, TRIBE_LOG_KEY_HOLD)
+            self.next_key = time.monotonic() + TRIBE_LOG_KEY_RETRY
+            success = False
             try:
-                time.sleep(.10)
-            finally:
-                keys.keyUp(value)
-            success = True
+                down = keys.keyDown(value)
+                try:
+                    time.sleep(TRIBE_LOG_KEY_HOLD)
+                finally:
+                    up = keys.keyUp(value)
+                success = down is not False and up is not False
+            except Exception:
+                log.exception('Reconnect keyboard input failed')
+            if success:
+                log.info('Reconnect key sent; waiting for tribe log recognition before retry')
         else:
             success = click(frame, value)
         if success:
             log.info('Reconnect action: %s %s', kind, value)
-            self.next_action = time.monotonic() + (RECONNECT_INTERVAL if kind == 'join' else RECONNECT_ACTION_DELAY)
+            self.next_action = time.monotonic() + (RECONNECT_INTERVAL if kind == 'join' else TRIBE_LOG_KEY_RETRY if kind == 'key' else RECONNECT_ACTION_DELAY)
             if kind == 'join':
                 self.loading_until = now + LOADING_TIMEOUT
             elif state == 'failure':
